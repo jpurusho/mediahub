@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeTheme, Menu, protocol, session, net } from 'electron';
+import { app, BrowserWindow, nativeTheme, Menu, protocol, session, net, dialog } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -9,6 +9,38 @@ import { initDatabase } from './services/database';
 config({ path: path.join(__dirname, '../../.env') });
 
 app.setName('MediaHub');
+
+// Global error handlers to prevent app crashes
+process.on('uncaughtException', (error: Error) => {
+  console.error('[Main Process] Uncaught Exception:', error);
+
+  // Log network-related errors but don't crash
+  if (error.message.includes('EHOSTUNREACH') ||
+      error.message.includes('ENETUNREACH') ||
+      error.message.includes('dgram')) {
+    console.warn('[Main Process] Network error (mDNS), continuing...');
+    return;
+  }
+
+  // For other errors, show a user-friendly dialog but don't crash
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    dialog.showErrorBox(
+      'An error occurred',
+      `MediaHub encountered an error but will continue running:\n\n${error.message}`
+    );
+  }
+});
+
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[Main Process] Unhandled Promise Rejection:', reason);
+
+  // Don't crash on network-related promise rejections
+  if (reason?.message?.includes('EHOSTUNREACH') ||
+      reason?.message?.includes('ENETUNREACH')) {
+    console.warn('[Main Process] Network error (mDNS), continuing...');
+    return;
+  }
+});
 
 const isDev = !app.isPackaged;
 let mainWindow: BrowserWindow | null = null;

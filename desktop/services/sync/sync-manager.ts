@@ -56,14 +56,6 @@ export class SyncManager {
     const stats = getLibraryStats();
     syncLog(`App started. Sync server on port ${port}. Library: ${stats.totalItems} items, ${stats.downloadedCount} downloaded. Device: ${os.hostname()}`);
 
-    this.discovery.startAdvertising(port, {
-      deviceName: os.hostname(),
-      version: app.getVersion(),
-      libraryCount: stats.totalItems,
-    });
-
-    this.discovery.startBrowsing();
-
     this.discovery.on('peer-found', (peer: PeerInfo) => {
       this.sendToRenderer('sync:peerFound', peer);
     });
@@ -71,6 +63,28 @@ export class SyncManager {
     this.discovery.on('peer-lost', (peerId: string) => {
       this.sendToRenderer('sync:peerLost', peerId);
     });
+
+    this.discovery.on('mdns-unavailable', (message: string) => {
+      syncLog(`WARNING: Local network peer discovery unavailable - ${message}`);
+      syncLog('Note: You can still sync by entering a peer IP:port manually if direct connection is available');
+    });
+
+    try {
+      this.discovery.startAdvertising(port, {
+        deviceName: os.hostname(),
+        version: app.getVersion(),
+        libraryCount: stats.totalItems,
+      });
+
+      this.discovery.startBrowsing();
+
+      if (!this.discovery.isMdnsAvailable()) {
+        syncLog('Peer discovery disabled: mDNS/Bonjour not available on this network');
+      }
+    } catch (error: any) {
+      syncLog(`WARNING: Failed to start peer discovery: ${error.message}`);
+      syncLog('App will continue to run, but peer discovery is disabled');
+    }
   }
 
   stop(): void {

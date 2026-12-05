@@ -1,6 +1,6 @@
 {
   "name": "mediahub",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "MediaHub - Comprehensive Media Library Manager",
   "main": "dist/desktop/index.js",
   "author": "Jerome Purushotham",
