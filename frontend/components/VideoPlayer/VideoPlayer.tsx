@@ -20,7 +20,9 @@ interface Props {
   onClose: () => void;
 }
 
-const PLAYABLE_FORMATS = new Set(['mp4', 'webm', 'mp3', 'ogg', 'wav']);
+// What Chromium can usually decode; the <video> onError handler covers the rest
+const AUDIO_FORMATS = new Set(['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav']);
+const PLAYABLE_FORMATS = new Set(['mp4', 'm4v', 'mov', 'mkv', 'webm', ...AUDIO_FORMATS]);
 
 function canPlayInline(format: string): boolean {
   return PLAYABLE_FORMATS.has(format.toLowerCase());
@@ -62,9 +64,10 @@ export default function VideoPlayer({ open, record, onClose }: Props) {
   const dividerStartY = useRef(0);
   const dividerStartHeight = useRef(0);
 
-  const recordFormat = record?.format || 'mp4';
+  // The file on disk is authoritative: a merge can yield another container than requested
+  const recordFormat = record?.filePath?.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase() || record?.format || 'mp4';
   const isPlayable = record ? canPlayInline(recordFormat) : false;
-  const isAudioOnly = recordFormat === 'mp3';
+  const isAudioOnly = AUDIO_FORMATS.has(recordFormat);
 
   useEffect(() => {
     if (open && record?.filePath) {

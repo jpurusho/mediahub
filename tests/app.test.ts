@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 
-describe('ytd', () => {
+describe('mediahub', () => {
   it('package.json has correct name', async () => {
     const pkg = await import('../package.json');
-    expect(pkg.name).toBe('ytd');
+    expect(pkg.name).toBe('mediahub');
   });
 
   it('shared types export expected interfaces', async () => {

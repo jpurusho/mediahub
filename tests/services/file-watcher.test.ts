@@ -302,8 +302,8 @@ describe('FileWatcher', () => {
       const addHandler = mockWatcher.on.mock.calls.find((c) => c[0] === 'add')?.[1];
 
       // Trigger add for non-media files
-      addHandler?.('/test/document.txt');
-      addHandler?.('/test/readme.md');
+      addHandler?.('/test/archive.zip');
+      addHandler?.('/test/program.exe');
       addHandler?.('/test/script.js');
 
       await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -476,13 +476,12 @@ describe('FileWatcher', () => {
       await fileWatcher.watchFolder(111, '/test', true);
 
       const config = mockChokidar.watch.mock.calls[0][1];
-      expect(config.ignored).toEqual(
-        expect.arrayContaining([
-          expect.any(RegExp), // dotfiles
-          /node_modules/,
-          /.git/,
-        ])
-      );
+      const ignored = (p: string) => config.ignored(p);
+      expect(ignored('/test/.DS_Store')).toBe(true);
+      expect(ignored('/test/sub/node_modules/x.mp4')).toBe(true);
+      expect(ignored('/test/clip.f137.mp4')).toBe(true);
+      expect(ignored('/test/My Library/digital.mp4')).toBe(false);
+      expect(ignored('/test/clip.mp4')).toBe(false);
     });
   });
 });

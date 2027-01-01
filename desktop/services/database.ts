@@ -3,6 +3,7 @@ import { app } from 'electron';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
+import { importLegacyData } from './legacy-import';
 import type { AuthTokens, UserInfo, QueueItem, DownloadRecord, DownloadRequest, LibraryItem, MediaItem, IndexedFolder, Transcript, TranscriptOptions, TranscriptSearchResult } from '../../shared/types';
 
 // Database row types (what SQLite returns)
@@ -243,6 +244,30 @@ export function initDatabase(): void {
   }
 
   runMigrations();
+  repairLibrary();
+}
+
+/** One-time recovery of data that the Library page could not see. */
+function repairLibrary(): void {
+  if (getSetting('library_repair_v1')) return;
+
+  const legacyPath = path.join(path.dirname(app.getPath('userData')), 'ytd', 'ytd.db');
+  try {
+    const imported = importLegacyData(db, legacyPath);
+    if (imported) console.log('[db] Imported data from legacy ytd database', imported);
+
+    const rows = db.prepare('SELECT * FROM library WHERE file_path IS NOT NULL').all() as any[];
+    for (const row of rows) {
+      const item = rowToLibraryItem(row);
+      if (item.filePath && fs.existsSync(item.filePath)) {
+        recordDownloadedMedia({ ...item, filePath: item.filePath });
+      }
+    }
+    setSetting('library_repair_v1', new Date().toISOString());
+  } catch (error) {
+    // Not flagged as done, so it is retried on the next start
+    console.error('[db] Library repair failed:', error);
+  }
 }
 
 function runMigrations(): void {
@@ -1005,11 +1030,14 @@ function rowToDownloadRecord(row: DatabaseRow): DownloadRecord {
 
 // ─── Path helpers ──────────────────────────────────────────────────────────
 
+export function getOutputDir(): string {
+  return getSetting('output_dir') || path.join(os.homedir(), 'Downloads');
+}
+
 export function resolveFilePath(relativePath: string | null): string | null {
   if (!relativePath) return null;
   if (path.isAbsolute(relativePath)) return relativePath;
-  const outputDir = getSetting('output_dir') || path.join(os.homedir(), 'Downloads');
-  return path.join(outputDir, relativePath);
+  return path.join(getOutputDir(), relativePath);
 }
 
 export function toRelativePath(absolutePath: string): string {
@@ -1632,6 +1660,87 @@ export function getMediaItems(opts?: {
   return rows.map(rowToMediaItem);
 }
 
+/**
+ * Register a finished download in media_items (what the Library page reads).
+ * One entry per video; a row the file watcher already made for the file is merged.
+ */
+export function recordDownloadedMedia(d: {
+  videoId: string;
+  title: string;
+  filePath: string;
+  fileSize?: number;
+  channel?: string;
+  channelId?: string;
+  thumbnailUrl?: string;
+  url: string;
+  format?: string;
+  quality?: string;
+  resolution?: string;
+  publishedAt?: string;
+  downloadedAt?: string;
+}): void {
+  const extension = path.extname(d.filePath).toLowerCase();
+  const audio = ['.mp3', '.m4a', '.aac', '.opus', '.ogg', '.flac', '.wav'].includes(extension);
+
+  db.transaction(() => {
+    const byVideo = db.prepare("SELECT id FROM media_items WHERE source = 'youtube' AND source_id = ?").get(d.videoId) as { id: number } | undefined;
+    const byPath = db.prepare('SELECT id FROM media_items WHERE file_path = ?').get(d.filePath) as { id: number } | undefined;
+
+    let id = byVideo?.id ?? byPath?.id;
+    if (byVideo && byPath && byVideo.id !== byPath.id) {
+      db.prepare('DELETE FROM media_items WHERE id = ?').run(byPath.id);
+    }
+    if (id === undefined) {
+      id = Number(db.prepare(
+        "INSERT INTO media_items (source, source_id, title, media_type, file_path) VALUES ('youtube', ?, ?, ?, ?)",
+      ).run(d.videoId, d.title, audio ? 'audio' : 'video', d.filePath).lastInsertRowid);
+    }
+
+    db.prepare(`
+      UPDATE media_items SET
+        source = 'youtube', source_id = ?, youtube_video_id = ?, title = ?, media_type = ?,
+        file_path = ?, file_size = ?, file_extension = ?, youtube_url = ?,
+        youtube_channel = COALESCE(?, youtube_channel),
+        youtube_channel_id = COALESCE(?, youtube_channel_id),
+        thumbnail_url = COALESCE(?, thumbnail_url),
+        youtube_format = ?, youtube_quality = ?, youtube_resolution = ?,
+        youtube_published_at = COALESCE(?, youtube_published_at),
+        youtube_downloaded_at = COALESCE(?, youtube_downloaded_at),
+        file_modified_at = NULL,
+        updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      d.videoId, d.videoId, d.title, audio ? 'audio' : 'video',
+      d.filePath, d.fileSize ?? 0, extension, d.url,
+      d.channel || null, d.channelId || null, d.thumbnailUrl || null,
+      extension.slice(1) || d.format || null, d.quality || null, d.resolution || null,
+      d.publishedAt || null, d.downloadedAt || null, id,
+    );
+  })();
+}
+
+export function getMediaItemsUnderFolder(folderPath: string): MediaItemRow[] {
+  const prefix = folderPrefix(folderPath);
+  const rows = db.prepare('SELECT * FROM media_items WHERE substr(file_path, 1, length(?)) = ?').all(prefix, prefix) as any[];
+  return rows.map(rowToMediaItem);
+}
+
+function folderPrefix(folderPath: string): string {
+  return folderPath.endsWith(path.sep) ? folderPath : folderPath + path.sep;
+}
+
+/** Merge a YouTube entry whose file moved into the entry for its new location. */
+export function moveYoutubeIdentity(fromId: number, toId: number): void {
+  db.transaction(() => {
+    const from = db.prepare('SELECT * FROM media_items WHERE id = ?').get(fromId) as any;
+    const to = db.prepare('SELECT * FROM media_items WHERE id = ?').get(toId) as any;
+    if (!from || !to) return;
+    db.prepare('DELETE FROM media_items WHERE id = ?').run(toId);
+    db.prepare("UPDATE media_items SET file_path = ?, file_modified_at = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(to.file_path, to.file_modified_at, fromId);
+  })();
+}
+
 export function updateMediaItem(id: number, updates: Partial<Omit<MediaItemRow, 'id' | 'addedAt'>>): void {
   const fields: string[] = [];
   const values: any[] = [];
@@ -1692,37 +1801,20 @@ export function deleteMediaItems(ids: number[]): void {
  * Returns the number of items deleted
  */
 export function deleteMediaItemsByFolderPath(folderPath: string): number {
-  // Normalize path separators
-  const normalizedPath = folderPath.replace(/\\/g, '/');
+  const prefix = folderPrefix(folderPath);
 
-  const transaction = db.transaction(() => {
-    // 1. Get all source_ids for media items in this folder (for playlist cleanup)
-    const items = db.prepare(`
-      SELECT source_id FROM media_items
-      WHERE REPLACE(file_path, '\\', '/') LIKE ?
-      AND source_id IS NOT NULL
-    `).all(`${normalizedPath}%`) as Array<{ source_id: string }>;
+  return db.transaction(() => {
+    // Playlist entries for YouTube videos survive; only local-file entries go
+    db.prepare(`
+      DELETE FROM local_playlist_items WHERE video_id IN (
+        SELECT source_id FROM media_items
+        WHERE source = 'local' AND substr(file_path, 1, length(?)) = ?
+      )
+    `).run(prefix, prefix);
 
-    // 2. Delete from playlists if any items have playlist entries
-    if (items.length > 0) {
-      const sourceIds = items.map(item => item.source_id);
-      const placeholders = sourceIds.map(() => '?').join(',');
-      db.prepare(`
-        DELETE FROM local_playlist_items
-        WHERE video_id IN (${placeholders})
-      `).run(...sourceIds);
-    }
-
-    // 3. Delete the media items
-    const result = db.prepare(`
-      DELETE FROM media_items
-      WHERE REPLACE(file_path, '\\', '/') LIKE ?
-    `).run(`${normalizedPath}%`);
-
-    return result.changes;
-  });
-
-  return transaction();
+    return db.prepare('DELETE FROM media_items WHERE substr(file_path, 1, length(?)) = ?')
+      .run(prefix, prefix).changes;
+  })();
 }
 
 export function getMediaItemStats(): { total: number; youtube: number; local: number; byType: Record<string, number> } {

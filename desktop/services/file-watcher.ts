@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import path from 'path';
 import { indexer } from './media-indexer';
+import { INTERMEDIATE_FILE } from './ytdlp-args';
 import {
   getIndexedFolders,
   getMediaItemByPath,
@@ -33,6 +34,12 @@ const ALL_MEDIA_EXTENSIONS = new Set([
   ...TEXT_EXTENSIONS,
   ...POWERPOINT_EXTENSIONS,
 ]);
+
+export function isIgnoredPath(root: string, candidate: string): boolean {
+  return path.relative(root, candidate).split(path.sep).some((segment) =>
+    segment !== '..' &&
+    (segment.startsWith('.') || segment === 'node_modules' || segment === '$RECYCLE.BIN' || INTERMEDIATE_FILE.test(segment)));
+}
 
 /**
  * FileWatcher - Monitors indexed folders for file changes
@@ -133,14 +140,9 @@ export class FileWatcher extends EventEmitter {
 
     try {
       const watcher = chokidar.watch(folderPath, {
-        ignored: [
-          /(^|[\/\\])\../, // ignore dotfiles
-          /node_modules/,
-          /.git/,
-          /Library/,
-          /System/,
-          /$RECYCLE.BIN/,
-        ],
+        // Judged relative to the watched folder, so that a parent such as
+        // "~/Media Library" or "~/.data" does not hide everything inside it
+        ignored: (p: string) => isIgnoredPath(folderPath, p),
         persistent: true,
         ignoreInitial: true, // don't trigger for existing files
         depth: recursive ? undefined : 0, // limit depth if not recursive
@@ -212,13 +214,10 @@ export class FileWatcher extends EventEmitter {
       this.folderPaths.delete(folderId);
 
       // Clear any pending debounce timers for this folder
-      const folderPath = this.folderPaths.get(folderId);
-      if (folderPath) {
-        for (const [key, timer] of this.debounceTimers.entries()) {
-          if (key.startsWith(`${folderId}:`)) {
-            clearTimeout(timer);
-            this.debounceTimers.delete(key);
-          }
+      for (const [key, timer] of this.debounceTimers.entries()) {
+        if (key.startsWith(`${folderId}:`)) {
+          clearTimeout(timer);
+          this.debounceTimers.delete(key);
         }
       }
 

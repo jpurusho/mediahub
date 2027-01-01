@@ -22,7 +22,7 @@ files:
 extraResources:
   - from: "bin/mac"
     to: "bin"
-    filter: ["**/*"]
+    filter: ["**/*", "!*.old"]
 
 mac:
   category: public.app-category.utilities

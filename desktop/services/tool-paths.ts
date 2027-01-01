@@ -74,6 +74,25 @@ export function getFfmpegPath(): string {
   return 'ffmpeg';
 }
 
+export function getFfprobePath(): string {
+  if (!isDev) {
+    const bundled = path.join(process.resourcesPath, 'bin', 'ffprobe');
+    if (fs.existsSync(bundled)) return bundled;
+  }
+
+  const devBundled = path.join(app.getAppPath(), 'bin', platformBinDir, 'ffprobe');
+  if (fs.existsSync(devBundled)) return devBundled;
+
+  const systemPath = findInPath('ffprobe');
+  if (systemPath) return systemPath;
+
+  for (const p of ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe']) {
+    if (fs.existsSync(p)) return p;
+  }
+
+  return 'ffprobe';
+}
+
 type ToolStatus = { installed: boolean; path: string; version?: string };
 type ToolsResult = { ytDlp: ToolStatus; ffmpeg: ToolStatus };
 

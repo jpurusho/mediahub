@@ -5,6 +5,7 @@ import * as http from 'http';
 import { config } from 'dotenv';
 import { registerIpcHandlers } from './ipc-handlers';
 import { initDatabase } from './services/database';
+import { handleMediaRequest } from './services/media-server';
 
 config({ path: path.join(__dirname, '../../.env') });
 
@@ -227,68 +228,8 @@ function startProductionServer(): Promise<number> {
     prodServer = http.createServer((req, res) => {
       const url = new URL(req.url!, `http://${req.headers.host}`);
 
-      // Video streaming endpoint
-      if (url.pathname === '/video') {
-        const videoPath = url.searchParams.get('path');
-        if (!videoPath || !fs.existsSync(videoPath)) {
-          res.writeHead(404);
-          res.end('Not found');
-          return;
-        }
-
-        const stat = fs.statSync(videoPath);
-        const fileSize = stat.size;
-        const ext = path.extname(videoPath).toLowerCase();
-        const contentType = mimeTypes[ext] || 'application/octet-stream';
-        const range = req.headers.range;
-
-        if (range) {
-          const parts = range.replace(/bytes=/, '').split('-');
-          const start = parseInt(parts[0], 10);
-          const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-          const chunkSize = (end - start) + 1;
-
-          const stream = fs.createReadStream(videoPath, { start, end });
-          res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': chunkSize,
-            'Content-Type': contentType,
-          });
-          stream.pipe(res);
-        } else {
-          res.writeHead(200, {
-            'Content-Length': fileSize,
-            'Accept-Ranges': 'bytes',
-            'Content-Type': contentType,
-          });
-          fs.createReadStream(videoPath).pipe(res);
-        }
-        return;
-      }
-
-      // Image serving endpoint
-      if (url.pathname === '/image') {
-        const imagePath = url.searchParams.get('path');
-        if (!imagePath || !fs.existsSync(imagePath)) {
-          res.writeHead(404);
-          res.end('Not found');
-          return;
-        }
-
-        const stat = fs.statSync(imagePath);
-        const fileSize = stat.size;
-        const ext = path.extname(imagePath).toLowerCase();
-        const contentType = mimeTypes[ext] || 'image/jpeg';
-
-        res.writeHead(200, {
-          'Content-Length': fileSize,
-          'Content-Type': contentType,
-          'Cache-Control': 'public, max-age=3600',
-        });
-        fs.createReadStream(imagePath).pipe(res);
-        return;
-      }
+      // /video and /image streaming
+      if (handleMediaRequest(req, res)) return;
 
       // Static file serving for renderer
       let pathname = url.pathname;
@@ -330,89 +271,6 @@ app.whenReady().then(async () => {
   // NOTE: Removed custom protocol handler - now using HTTP server for video streaming
   // Custom protocols had security conflicts with Electron 45 (seekable: 0-0 issue)
   // HTTP-based serving is more reliable and follows web standards
-
-  /*
-  // OLD: protocol.handle('local-media', (request) => {
-    const filePath = decodeURIComponent(request.url.replace('local-media://', ''));
-
-    if (!fs.existsSync(filePath)) {
-      return new Response('Not found', { status: 404 });
-    }
-
-    const stat = fs.statSync(filePath);
-    const fileSize = stat.size;
-    const rangeHeader = request.headers.get('range');
-
-    const mimeTypes: Record<string, string> = {
-      '.mp4': 'video/mp4',
-      '.webm': 'video/webm',
-      '.mp3': 'audio/mpeg',
-      '.ogg': 'audio/ogg',
-      '.wav': 'audio/wav',
-    };
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = mimeTypes[ext] || 'application/octet-stream';
-
-    function createFileStream(filePath: string, opts?: { start?: number; end?: number }): ReadableStream {
-      const fileStream = fs.createReadStream(filePath, opts);
-      let closed = false;
-
-      return new ReadableStream({
-        start(controller) {
-          fileStream.on('data', (chunk) => {
-            if (!closed) {
-              try { controller.enqueue(chunk); } catch { closed = true; }
-            }
-          });
-          fileStream.on('end', () => {
-            if (!closed) {
-              closed = true;
-              try { controller.close(); } catch {}
-            }
-          });
-          fileStream.on('error', () => {
-            if (!closed) {
-              closed = true;
-              try { controller.close(); } catch {}
-            }
-          });
-        },
-        cancel() {
-          closed = true;
-          fileStream.destroy();
-        },
-      });
-    }
-
-    if (rangeHeader) {
-      const match = rangeHeader.match(/bytes=(\d+)-(\d*)/);
-      if (match) {
-        const start = parseInt(match[1], 10);
-        const end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
-        const chunkSize = end - start + 1;
-
-        return new Response(createFileStream(filePath, { start, end }) as any, {
-          status: 206,
-          headers: {
-            'Content-Type': contentType,
-            'Content-Length': String(chunkSize),
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-          },
-        });
-      }
-    }
-
-    return new Response(createFileStream(filePath) as any, {
-      status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Length': String(fileSize),
-        'Accept-Ranges': 'bytes',
-      },
-    });
-  });
-  */
 
   if (process.platform === 'darwin' && app.dock) {
     const iconPath = path.join(__dirname, '../resources/icon.png');

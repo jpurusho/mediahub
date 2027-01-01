@@ -2,7 +2,8 @@ import { spawn, ChildProcess, execSync } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getYtDlpPath, getFfmpegPath, getQjsPath } from './tool-paths';
-import { getSetting } from './database';
+import { getSetting, getOutputDir } from './database';
+import { buildDownloadArgs, FILE_MARKER } from './ytdlp-args';
 import { logger } from './logger';
 import type { QueueItem, FormatInfo } from '../../shared/types';
 
@@ -53,7 +54,7 @@ export class DownloadEngine {
   }
 
   startDownload(item: QueueItem): void {
-    const outputDir = getSetting('output_dir') || path.join(require('os').homedir(), 'Downloads');
+    const outputDir = getOutputDir();
     if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
 
     const args = this.buildCommand(item, outputDir);
@@ -78,95 +79,53 @@ export class DownloadEngine {
     this.activeJobs.set(item.id, job);
 
     let stderrBuffer = '';
+    let stdoutRest = '';
     let outputFilePath = '';
 
-    proc.stdout?.on('data', (data: Buffer) => {
-      const lines = data.toString().split('\n');
-      for (const line of lines) {
-        const trimmed = line.trim();
-
-        // Parse progress from yt-dlp output
-        const progressMatch = trimmed.match(/(\d+\.?\d*)%/);
-        const speedMatch = trimmed.match(/at\s+(\S+)/);
-        const etaMatch = trimmed.match(/ETA\s+(\S+)/);
-
-        if (progressMatch) {
-          const progress = parseFloat(progressMatch[1]);
-          const speed = speedMatch?.[1] || '';
-          const eta = etaMatch?.[1] || '';
-
-          this.onProgress?.(item.id, {
-            progress,
-            speed,
-            eta,
-            downloadedBytes: 0,
-            totalBytes: 0,
-          });
-        }
-
-        // Detect output file path from various yt-dlp log patterns
-        const destMatch = trimmed.match(/\[(?:download|Merger)\].*?Destination:\s*(.+)/);
-        const mergeMatch = trimmed.match(/\[Merger\]\s*Merging formats into "(.+)"/);
-        const extractMatch = trimmed.match(/\[ExtractAudio\]\s*Destination:\s*(.+)/);
-        const postMatch = trimmed.match(/\[(?:ExtractAudio|ffmpeg)\].*?(?:Destination|Not converting):\s*(.+)/);
-
-        if (mergeMatch) {
-          outputFilePath = mergeMatch[1];
-        } else if (extractMatch) {
-          outputFilePath = extractMatch[1];
-        } else if (postMatch) {
-          outputFilePath = postMatch[1];
-        } else if (destMatch) {
-          outputFilePath = destMatch[1];
-        }
-
-        // Already downloaded detection
-        if (trimmed.includes('has already been downloaded')) {
-          const alreadyMatch = trimmed.match(/\[download\]\s*(.+?)\s*has already been downloaded/);
-          if (alreadyMatch) outputFilePath = alreadyMatch[1];
-        }
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith(FILE_MARKER)) {
+        outputFilePath = trimmed.slice(FILE_MARKER.length);
+        return;
       }
+
+      const progressMatch = trimmed.match(/^\[download\]\s+(\d+\.?\d*)%/);
+      if (progressMatch) {
+        this.onProgress?.(item.id, {
+          progress: parseFloat(progressMatch[1]),
+          speed: trimmed.match(/at\s+(\S+)/)?.[1] || '',
+          eta: trimmed.match(/ETA\s+(\S+)/)?.[1] || '',
+          downloadedBytes: 0,
+          totalBytes: 0,
+        });
+      }
+    };
+
+    proc.stdout?.setEncoding('utf8');
+    proc.stdout?.on('data', (data: string) => {
+      // A chunk can end mid-line
+      const lines = (stdoutRest + data).split('\n');
+      stdoutRest = lines.pop() || '';
+      lines.forEach(handleLine);
     });
 
     proc.stderr?.on('data', (data: Buffer) => {
-      const text = data.toString();
-      stderrBuffer += text;
-
-      // yt-dlp sometimes logs destination on stderr
-      const stderrDest = text.match(/\[ExtractAudio\]\s*Destination:\s*(.+)/);
-      if (stderrDest) outputFilePath = stderrDest[1].trim();
+      stderrBuffer += data.toString();
     });
 
     proc.on('close', (code) => {
       this.activeJobs.delete(item.id);
+      handleLine(stdoutRest);
 
-      if (code === 0) {
-        // If we didn't capture the path, try to find the file in output dir
-        if (!outputFilePath || !fs.existsSync(outputFilePath)) {
-          const outputDir = getSetting('output_dir') || path.join(require('os').homedir(), 'Downloads');
-          const ext = item.format === 'mp3' ? '.mp3' : `.${item.format}`;
-          try {
-            const files = fs.readdirSync(outputDir)
-              .filter((f: string) => f.endsWith(ext))
-              .map((f: string) => ({ name: f, time: fs.statSync(path.join(outputDir, f)).mtimeMs }))
-              .sort((a: any, b: any) => b.time - a.time);
-            if (files.length > 0) {
-              outputFilePath = path.join(outputDir, files[0].name);
-            }
-          } catch (error) {
-            logger.warn('Failed to find downloaded file in output directory', { error, outputDir });
-          }
-        }
-
-        let fileSize = 0;
-        if (outputFilePath && fs.existsSync(outputFilePath)) {
-          fileSize = fs.statSync(outputFilePath).size;
-        }
-        this.onComplete?.(item.id, outputFilePath, fileSize);
-      } else {
+      if (code !== 0) {
         console.error(`[download] yt-dlp exited with code ${code} for queue ${item.id}:\n${stderrBuffer}`);
-        const errorMsg = this.classifyError(stderrBuffer);
-        this.onError?.(item.id, errorMsg);
+        this.onError?.(item.id, this.classifyError(stderrBuffer));
+      } else if (!outputFilePath || !fs.existsSync(outputFilePath)) {
+        // Never guess: picking another file would map this video to the wrong one
+        logger.warn('Downloaded file could not be located', { outputFilePath, outputDir });
+        this.onError?.(item.id, 'Download finished but the file could not be located');
+      } else {
+        this.onComplete?.(item.id, outputFilePath, fs.statSync(outputFilePath).size);
       }
     });
 
@@ -299,52 +258,7 @@ export class DownloadEngine {
   }
 
   private buildCommand(item: QueueItem, outputDir: string): string[] {
-    const isSegment = !!(item.startTime || item.endTime);
-
-    // For segment downloads, use a unique filename that includes the time range
-    // to avoid ffmpeg "file already exists" errors (exit code 183).
-    // --force-overwrites tells yt-dlp to overwrite, but ffmpeg subprocess also needs -y.
-    // --no-part prevents .part temp files that cause conflicts on retry.
-    let outputTemplate: string;
-    if (isSegment) {
-      const startTag = (item.startTime || '0').replace(/:/g, '.');
-      const endTag = (item.endTime || 'end').replace(/:/g, '.');
-      outputTemplate = path.join(outputDir, `%(title)s [${startTag}-${endTag}].%(ext)s`);
-    } else {
-      outputTemplate = path.join(outputDir, '%(title)s.%(ext)s');
-    }
-
-    const args: string[] = [
-      '--newline',
-      '--no-colors',
-      // Segment downloads: --force-overwrites so ffmpeg can overwrite intermediates,
-      // --no-part avoids .part file conflicts. Full downloads: resume safely.
-      ...(isSegment ? ['--force-overwrites', '--no-part'] : ['--continue', '--no-overwrites']),
-      '-o', outputTemplate,
-    ];
-
-    // Resolution/quality selection — prefer web-compatible codecs (H.264 video, AAC audio)
-    // This ensures videos play in the built-in HTML5 player
-    if (item.format === 'mp3') {
-      args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
-    } else if (item.resolution) {
-      // Prefer h264+aac, fall back to vp9+opus, then any format
-      args.push('-f', `bestvideo[vcodec^=avc1][height<=${item.resolution}]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=vp9][height<=${item.resolution}]+bestaudio/bestvideo[height<=${item.resolution}]+bestaudio/best[height<=${item.resolution}]/best`);
-      args.push('--merge-output-format', item.format);
-    } else {
-      // Prefer h264+aac for web compatibility
-      args.push('-f', 'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=vp9]+bestaudio/bestvideo+bestaudio/best');
-      args.push('--merge-output-format', item.format);
-    }
-
-    // Time range segment extraction
-    if (isSegment) {
-      const start = item.startTime || '0';
-      const end = item.endTime || 'inf';
-      args.push('--download-sections', `*${start}-${end}`);
-      // Pass -y to ffmpeg so it overwrites without prompting
-      args.push('--postprocessor-args', 'ffmpeg:-y');
-    }
+    const args = buildDownloadArgs(item, outputDir);
 
     // Tell yt-dlp where ffmpeg is
     const ffmpegPath = getFfmpegPath();

@@ -2,6 +2,19 @@
 
 All notable changes to MediaHub will be documented in this file.
 
+## [2.0.2] - 2026-12-31
+
+### Fixed
+- Downloads now appear in the Library with their title and channel
+- Data from the old "ytd" app (library, history, playlists) is recovered on first start
+- Folder rescan keeps existing entries, YouTube details and playlists
+- Title matching no longer maps a video to the wrong file
+- WebM downloads no longer turn into MKV; MKV, MOV and M4A play in the app
+- Video length and resolution are read without a Homebrew ffprobe
+- The same queued download can no longer start twice
+- Update download link points to the renamed app
+- Download file names now include the video ID
+
 ## [2.0.0] - 2026-11-23
 
 ### 🎉 Major Release: YouTube Downloader → MediaHub

@@ -1,6 +1,4 @@
 import { BrowserWindow } from 'electron';
-import * as path from 'path';
-import * as os from 'os';
 import { DownloadEngine } from './download-engine';
 import { fileIntegrityService } from './file-integrity';
 import { retryManager, DEFAULT_RETRY_CONFIG } from './retry-manager';
@@ -9,7 +7,7 @@ import { logger } from './logger';
 import {
   addToQueue, getQueue, getQueueItem, updateQueueItem, deleteQueueItem,
   getPendingQueueItems, getActiveQueueItems, addDownloadRecord, getSetting,
-  clearFailedQueue, upsertLibraryItem, toRelativePath,
+  clearFailedQueue, upsertLibraryItem, toRelativePath, recordDownloadedMedia, getOutputDir,
 } from './database';
 import type { QueueItem, DownloadRequest, DownloadProgress, DownloadRecord } from '../../shared/types';
 
@@ -92,7 +90,17 @@ export class QueueManager {
     this.processNext();
   }
 
-  private async processNext(): Promise<void> {
+  private scheduling: Promise<void> = Promise.resolve();
+
+  /** Serialised: overlapping runs would start the same item twice, onto one file. */
+  private processNext(): Promise<void> {
+    this.scheduling = this.scheduling
+      .then(() => this.startPending())
+      .catch((error) => logger.error('[QueueManager] Scheduling failed', { error }));
+    return this.scheduling;
+  }
+
+  private async startPending(): Promise<void> {
     const activeCount = this.engine.getActiveCount();
     if (activeCount >= this.maxConcurrent) return;
 
@@ -108,7 +116,7 @@ export class QueueManager {
       const item = readyItems[i];
 
       // Check disk space before starting download
-      const outputDir = getSetting('output_dir') || path.join(os.homedir(), 'Downloads');
+      const outputDir = getOutputDir();
       const estimatedSize = diskSpaceService.estimateDownloadSize(
         item.format || 'mp4',
         item.quality || 'best',
@@ -226,6 +234,13 @@ export class QueueManager {
       quality: item.quality,
       resolution: item.resolution,
       filePath: toRelativePath(filePath),
+      fileSize: integrityResult.fileSize,
+      downloadedAt: new Date().toISOString(),
+    });
+
+    recordDownloadedMedia({
+      ...item,
+      filePath,
       fileSize: integrityResult.fileSize,
       downloadedAt: new Date().toISOString(),
     });

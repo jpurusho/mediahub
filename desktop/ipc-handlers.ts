@@ -19,8 +19,10 @@ import {
   upsertLibraryItem, toRelativePath,
   getMediaItems, getMediaItem, getMediaItemByPath, getMediaItemByYoutubeId, deleteMediaItems, getMediaItemStats,
   getIndexedFolders, getIndexedFolder, addIndexedFolder, updateIndexedFolder, deleteIndexedFolder,
-  resolveFilePath,
+  resolveFilePath, getOutputDir, recordDownloadedMedia, deleteMediaItemsByFolderPath,
 } from './services/database';
+import { findFileForVideo } from './services/title-match';
+import { rescanFolder } from './services/folder-rescan';
 import { SyncManager } from './services/sync/sync-manager';
 import { transcriptionQueueManager } from './services/transcription-queue-manager';
 import { claudeAnalysisService } from './services/claude-analysis';
@@ -48,18 +50,12 @@ function getYouTubeService(): YouTubeApiService {
   return youtubeService;
 }
 
-// Helper function to get the output directory from settings
-function getOutputDir(): string {
-  const os = require('os');
-  return getSetting('output_dir') || path.join(os.homedir(), 'Downloads', 'ytd');
-}
-
 // Helper function to download file with progress (fallback when code signing fails)
 async function downloadFileWithProgress(url: string): Promise<string> {
   const https = require('https');
   // Use Electron's proper Downloads path (handles localization: Descargas, Téléchargements, etc.)
   const downloadsDir = app.getPath('downloads');
-  const fileName = url.split('/').pop() || 'ytd-update.zip';
+  const fileName = url.split('/').pop() || 'mediahub-update.zip';
   const destPath = path.join(downloadsDir, fileName);
   const tempPath = `${destPath}.download`; // Atomic write: use temp file
 
@@ -73,7 +69,7 @@ async function downloadFileWithProgress(url: string): Promise<string> {
     };
 
     const follow = (currentUrl: string) => {
-      https.get(currentUrl, { headers: { 'User-Agent': 'ytd-updater' } }, (res: IncomingMessage) => {
+      https.get(currentUrl, { headers: { 'User-Agent': 'mediahub-updater' } }, (res: IncomingMessage) => {
         // Follow redirects
         if (res.statusCode === 301 || res.statusCode === 302) {
           if (res.headers.location) {
@@ -347,58 +343,46 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('downloads:rescanFolder', async (_event, folderPath: string) => {
     const MEDIA_EXTS = new Set(['.mp4', '.webm', '.mkv', '.mp3', '.m4a', '.ogg', '.wav', '.mov', '.avi']);
 
-    const files: string[] = [];
+    let files: string[];
     try {
-      for (const entry of fs.readdirSync(folderPath)) {
-        if (MEDIA_EXTS.has(path.extname(entry).toLowerCase())) {
-          files.push(path.join(folderPath, entry));
-        }
-      }
+      files = (fs.readdirSync(folderPath, { recursive: true }) as string[])
+        .filter((entry) => MEDIA_EXTS.has(path.extname(entry).toLowerCase()) && !path.basename(entry).startsWith('.'))
+        .map((entry) => path.join(folderPath, entry));
     } catch {
       return { updated: 0, stillMissing: 0, error: 'Could not read folder' };
     }
 
-    function normalise(s: string): string {
-      return s.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
-    }
-
     // Rescan library items (primary source of truth)
-    const libraryItems = getLibraryItems({ limit: 100000 });
     let updated = 0;
     let stillMissing = 0;
 
-    for (const item of libraryItems) {
-      if (item.filePath && fs.existsSync(item.filePath)) continue;
+    for (const item of getLibraryItems({ limit: 100000 })) {
+      let filePath = item.filePath && fs.existsSync(item.filePath) ? item.filePath : undefined;
 
-      const titleNorm = normalise(item.title);
-      const match = files.find((f) => {
-        const base = normalise(path.basename(f, path.extname(f)));
-        return base === titleNorm || base.startsWith(titleNorm.slice(0, 30));
-      });
-
-      if (match) {
+      if (!filePath) {
+        filePath = findFileForVideo(files, item.videoId, item.title);
+        if (!filePath) {
+          if (item.fileSize > 0) stillMissing++;
+          continue;
+        }
         upsertLibraryItem({
           videoId: item.videoId,
           title: item.title,
           url: item.url || `https://www.youtube.com/watch?v=${item.videoId}`,
-          filePath: toRelativePath(match),
-          fileSize: fs.statSync(match).size,
+          filePath: toRelativePath(filePath),
+          fileSize: fs.statSync(filePath).size,
         });
         updated++;
-      } else if (item.fileSize > 0) {
-        stillMissing++;
       }
+
+      // Also repairs entries whose file was found earlier but never reached the Library page
+      recordDownloadedMedia({ ...item, filePath, fileSize: fs.statSync(filePath).size });
     }
 
     // Also update old downloads table for backward compat
-    const history = getDownloadHistory(100000);
-    for (const record of history) {
+    for (const record of getDownloadHistory(100000)) {
       if (record.filePath && fs.existsSync(record.filePath)) continue;
-      const titleNorm = normalise(record.title);
-      const match = files.find((f) => {
-        const base = normalise(path.basename(f, path.extname(f)));
-        return base === titleNorm || base.startsWith(titleNorm.slice(0, 30));
-      });
+      const match = findFileForVideo(files, record.videoId, record.title);
       if (match) updateDownloadFilePath(record.id, match);
     }
 
@@ -557,7 +541,7 @@ export function registerIpcHandlers(): void {
     }
 
     // Delete all media items from this folder
-    const itemsDeleted = require('./services/database').deleteMediaItemsByFolderPath(folder.path);
+    const itemsDeleted = deleteMediaItemsByFolderPath(folder.path);
 
     // Delete the folder entry
     deleteIndexedFolder(id);
@@ -579,33 +563,14 @@ export function registerIpcHandlers(): void {
 
     logger.info('[IPC] Rescanning folder', { folderId: id, path: folder.path });
 
-    // Delete existing media items from this folder
-    const itemsDeleted = require('./services/database').deleteMediaItemsByFolderPath(folder.path);
-
-    logger.info('[IPC] Deleted old media items before rescan', {
-      folderId: id,
-      itemsDeleted
-    });
-
-    // Re-scan the folder
-    await indexer.scanFolder(folder.path, folder.recursive);
+    const result = await rescanFolder(folder.path, folder.recursive);
 
     // Update last scanned timestamp
     updateIndexedFolder(id, { lastScannedAt: new Date().toISOString() });
 
-    logger.info('[IPC] Folder rescan complete', {
-      folderId: id
-    });
+    logger.info('[IPC] Folder rescan complete', { folderId: id, ...result });
 
-    // Get the final progress (approximation of files found/indexed)
-    const progress = indexer.getProgress();
-
-    return {
-      itemsDeleted,
-      filesFound: progress.filesFound,
-      filesIndexed: progress.filesProcessed,
-      filesFailed: progress.filesFailed
-    };
+    return result;
   });
 
   // ─── File Watcher ────────────────────────────────────────────────────────────
@@ -989,7 +954,7 @@ export function registerIpcHandlers(): void {
           status: 'available',
           version: latestVersion,
           // Return a placeholder URL - actual download is handled by electron-updater
-          url: `https://github.com/jpurusho/ytd/releases/download/v${latestVersion}/ytd-${latestVersion}-arm64-mac.zip`
+          url: `https://github.com/jpurusho/mediahub/releases/download/v${latestVersion}/MediaHub-${latestVersion}-arm64-mac.zip`
         };
       }
 
@@ -1044,7 +1009,7 @@ export function registerIpcHandlers(): void {
             logger.info('[Update] Falling back to custom download (no code signing required)');
             const pendingUpdate = (global as any).pendingUpdateInfo;
             if (pendingUpdate) {
-              const downloadUrl = `https://github.com/jpurusho/ytd/releases/download/v${pendingUpdate.version}/ytd-${pendingUpdate.version}-arm64-mac.zip`;
+              const downloadUrl = `https://github.com/jpurusho/mediahub/releases/download/v${pendingUpdate.version}/MediaHub-${pendingUpdate.version}-arm64-mac.zip`;
 
               // Download to ~/Downloads/ using simple HTTPS
               downloadFileWithProgress(downloadUrl).then((filePath) => {
@@ -1052,7 +1017,7 @@ export function registerIpcHandlers(): void {
                   success: true,
                   path: filePath,
                   version: pendingUpdate.version,
-                  message: `Update downloaded to ${filePath}. Extract and replace /Applications/ytd.app, then run: xattr -rc /Applications/ytd.app`
+                  message: `Update downloaded to ${filePath}. Extract and replace /Applications/MediaHub.app, then run: xattr -rc /Applications/MediaHub.app`
                 });
               }).catch((downloadError) => {
                 reject(new Error(`Fallback download failed: ${downloadError.message}`));
@@ -1088,10 +1053,7 @@ export function registerIpcHandlers(): void {
     if (!fs.existsSync(filePath)) {
       return { error: 'File not found. It may have been moved or deleted.' };
     }
-    // Use HTTP server for video streaming
-    // Dev: Vite on 5173, Prod: HTTP server on dynamic port
-    const isDev = !require('electron').app.isPackaged;
-    const port = isDev ? '5173' : require('./index').getProdServerPort();
+    const port = require('./index').getProdServerPort();
     return { url: `http://localhost:${port}/video?path=${encodeURIComponent(filePath)}` };
   });
 
@@ -1105,10 +1067,7 @@ export function registerIpcHandlers(): void {
     if (!fs.existsSync(filePath)) {
       return { error: 'File not found. It may have been moved or deleted.' };
     }
-    // Use HTTP server for image serving
-    // Dev: Vite on 5173, Prod: HTTP server on dynamic port
-    const isDev = !require('electron').app.isPackaged;
-    const port = isDev ? '5173' : require('./index').getProdServerPort();
+    const port = require('./index').getProdServerPort();
     return { url: `http://localhost:${port}/image?path=${encodeURIComponent(filePath)}` };
   });
 

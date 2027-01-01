@@ -1,9 +1,11 @@
 import { EventEmitter } from 'events';
 import fs from 'fs/promises';
 import path from 'path';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import sharp from 'sharp';
+import { getFfprobePath } from './tool-paths';
+import { INTERMEDIATE_FILE } from './ytdlp-args';
 import { createMediaItem, getMediaItemByPath, updateMediaItem } from './database';
 import type { MediaItem } from '../../shared/types';
 
@@ -11,7 +13,8 @@ import type { MediaItem } from '../../shared/types';
 let parseFile: any;
 let fileTypeFromFile: any;
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
 
 // Supported file extensions
 const VIDEO_EXTENSIONS = ['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v', '.flv', '.wmv', '.mpg', '.mpeg', '.3gp'];
@@ -211,7 +214,9 @@ export class MediaIndexer extends EventEmitter {
 
       // Check if already indexed and unchanged
       const existing = await getMediaItemByPath(filePath);
-      if (existing && existing.fileSize === fileSize && existing.fileModifiedAt === fileModifiedAt) {
+      // Videos without a duration were indexed while ffprobe was unreachable: retry them
+      const incomplete = existing?.mediaType === 'video' && !existing.duration;
+      if (existing && !incomplete && existing.fileSize === fileSize && existing.fileModifiedAt === fileModifiedAt) {
         console.log(`[MediaIndexer] File unchanged, skipping: ${path.basename(filePath)}`);
         return existing as unknown as MediaItem;
       }
@@ -256,7 +261,8 @@ export class MediaIndexer extends EventEmitter {
       if (existing) {
         // Update existing item
         updateMediaItem(existing.id, {
-          title,
+          // Keep the real video title of downloads
+          ...(existing.source !== 'youtube' && { title }),
           fileSize,
           duration,
           fileModifiedAt,
@@ -395,8 +401,12 @@ export class MediaIndexer extends EventEmitter {
    */
   private async extractVideoMetadata(filePath: string): Promise<VideoMetadata> {
     try {
-      const cmd = `ffprobe -v quiet -print_format json -show_format -show_streams "${filePath}"`;
-      const { stdout } = await execAsync(cmd, { timeout: 10000 });
+      // No shell: file names are untrusted
+      const { stdout } = await execFileAsync(
+        getFfprobePath(),
+        ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+        { timeout: 10000 },
+      );
       const data = JSON.parse(stdout);
 
       const videoStream = data.streams?.find((s: any) => s.codec_type === 'video');
@@ -498,7 +508,7 @@ export class MediaIndexer extends EventEmitter {
             const subFiles = await this.findMediaFiles(fullPath, recursive);
             files.push(...subFiles);
           }
-        } else if (entry.isFile()) {
+        } else if (entry.isFile() && !entry.name.startsWith('.') && !INTERMEDIATE_FILE.test(entry.name)) {
           // Check if file has a supported extension
           const ext = path.extname(entry.name).toLowerCase();
           if (
