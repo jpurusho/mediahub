@@ -2,7 +2,7 @@
 
 All notable changes to MediaHub will be documented in this file.
 
-## [2.0.2] - 2026-12-31
+## [2.0.3] - 2026-12-31
 
 ### Fixed
 - Downloads now appear in the Library with their title and channel
@@ -14,6 +14,7 @@ All notable changes to MediaHub will be documented in this file.
 - The same queued download can no longer start twice
 - Update download link points to the renamed app
 - Download file names now include the video ID
+- Release build no longer depends on the defunct ffmpeg host
 
 ## [2.0.0] - 2026-11-23
 

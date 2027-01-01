@@ -47,13 +47,7 @@ jobs:
           chmod +x bin/mac/yt-dlp
           bin/mac/yt-dlp --version
           # ffmpeg + ffprobe
-          curl -L --fail "https://www.osxexperts.net/ffmpeg7arm.zip" -o /tmp/ffmpeg.zip
-          unzip -o /tmp/ffmpeg.zip -d bin/mac/
-          rm /tmp/ffmpeg.zip
-          curl -L --fail "https://www.osxexperts.net/ffprobe7arm.zip" -o /tmp/ffprobe.zip
-          unzip -o /tmp/ffprobe.zip -d bin/mac/
-          rm /tmp/ffprobe.zip
-          chmod +x bin/mac/ffmpeg bin/mac/ffprobe
+          bash scripts/fetch-ffmpeg-mac.sh bin/mac
           # quickjs
           brew install quickjs
           cp "$(realpath /opt/homebrew/bin/qjs)" bin/mac/qjs

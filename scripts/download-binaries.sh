@@ -30,34 +30,11 @@ chmod +x "$BIN_DIR/yt-dlp"
 echo "  yt-dlp: $("$BIN_DIR/yt-dlp" --version)"
 
 # ─── ffmpeg ──────────────────────────────────────────────────────────────────
-# For macOS: download arm64 build for Apple Silicon (works natively)
-# The CI runner is x64 but we target arm64 for the universal app
+# macOS: arm64 build for Apple Silicon
 
 echo "Downloading ffmpeg..."
 if [ "$PLATFORM" = "darwin" ]; then
-  # Use osxexperts.net arm64 builds (Apple Silicon native)
-  FFMPEG_URL="https://www.osxexperts.net/ffmpeg7arm.zip"
-  FFPROBE_URL="https://www.osxexperts.net/ffprobe7arm.zip"
-
-  # Try arm64 builds first
-  if curl -L --fail "$FFMPEG_URL" -o /tmp/ffmpeg.zip 2>/dev/null; then
-    unzip -o /tmp/ffmpeg.zip -d "$BIN_DIR/"
-    rm /tmp/ffmpeg.zip
-  elif curl -L --fail "https://evermeet.cx/ffmpeg/getrelease/zip" -o /tmp/ffmpeg.zip 2>/dev/null; then
-    unzip -o /tmp/ffmpeg.zip -d "$BIN_DIR/"
-    rm /tmp/ffmpeg.zip
-  else
-    echo "ERROR: Could not download ffmpeg"
-    exit 1
-  fi
-
-  if curl -L --fail "$FFPROBE_URL" -o /tmp/ffprobe.zip 2>/dev/null; then
-    unzip -o /tmp/ffprobe.zip -d "$BIN_DIR/"
-    rm /tmp/ffprobe.zip
-  elif curl -L --fail "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip" -o /tmp/ffprobe.zip 2>/dev/null; then
-    unzip -o /tmp/ffprobe.zip -d "$BIN_DIR/"
-    rm /tmp/ffprobe.zip
-  fi
+  bash "$(dirname "$0")/fetch-ffmpeg-mac.sh" "$BIN_DIR"
 
 elif [ "$PLATFORM" = "linux" ]; then
   FFMPEG_URL="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
